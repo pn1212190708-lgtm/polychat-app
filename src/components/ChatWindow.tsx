@@ -4,12 +4,12 @@ import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { ArrowLeft, Languages, Loader2, Send, Sparkles, Video } from "lucide-react";
 import { LANGUAGE_LABELS, type AppLanguage, type Message, type Profile } from "@/types/chat";
 import { getSupabaseClient } from "@/lib/supabase";
-import VideoCallModal from "@/components/VideoCallModal";
 
 interface ChatWindowProps {
   currentUser: Profile;
   recipient: Profile;
   onBack: () => void;
+  onStartVideoCall: (peer: Profile) => void;
 }
 
 function getInitials(name: string, email: string): string {
@@ -32,20 +32,23 @@ function formatTime(iso: string): string {
   }
 }
 
-export default function ChatWindow({ currentUser, recipient, onBack }: ChatWindowProps) {
+export default function ChatWindow({
+  currentUser,
+  recipient,
+  onBack,
+  onStartVideoCall,
+}: ChatWindowProps) {
   const [messages, setMessages] = useState<Message[]>([]);
   const [loading, setLoading] = useState(true);
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [inVideoCall, setInVideoCall] = useState(false);
 
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   const myLang: AppLanguage = currentUser.language ?? "vi";
   const recipientLang: AppLanguage = recipient.language ?? "en";
-  const roomID = [currentUser.id, recipient.id].sort().join("_");
 
   const scrollToBottom = (behavior: ScrollBehavior = "smooth") => {
     requestAnimationFrame(() => {
@@ -202,7 +205,7 @@ export default function ChatWindow({ currentUser, recipient, onBack }: ChatWindo
   };
 
   const handleStartVideoCall = () => {
-    setInVideoCall(true);
+    onStartVideoCall(recipient);
     void sendMessageContent("📹 Đã bắt đầu cuộc gọi video", false);
   };
 
@@ -379,15 +382,6 @@ export default function ChatWindow({ currentUser, recipient, onBack }: ChatWindo
           </button>
         </div>
       </div>
-      {inVideoCall && (
-        <VideoCallModal
-          roomID={roomID}
-          userID={currentUser.id}
-          userName={currentUser.display_name || currentUser.email.split("@")[0] || "User"}
-          peerName={recipient.display_name || recipient.email.split("@")[0] || "User"}
-          onClose={() => setInVideoCall(false)}
-        />
-      )}
     </section>
   );
 }

@@ -1,18 +1,33 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
-import { Loader2, MessageSquareText } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Loader2, MessageSquareText, PhoneOff } from "lucide-react";
 import type { User } from "@supabase/supabase-js";
 import type { Profile } from "@/types/chat";
 import { getSupabaseClient, isSupabaseConfigured } from "@/lib/supabase";
+import {
+  getCallChannelName,
+  sendCallSignal,
+  type CallSignalPayload,
+} from "@/lib/callSignaling";
 import AuthScreen from "@/components/AuthScreen";
 import LanguageSetupScreen from "@/components/LanguageSetupScreen";
 import Sidebar from "@/components/Sidebar";
 import ChatWindow from "@/components/ChatWindow";
+import IncomingCallPopup from "@/components/IncomingCallPopup";
+import VideoCallModal from "@/components/VideoCallModal";
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
   userChoice: Promise<{ outcome: "accepted" | "dismissed" }>;
+}
+
+interface ActiveCallState {
+  roomID: string;
+  peerId: string;
+  peerName: string;
+  isCaller: boolean;
+  answered: boolean;
 }
 
 const AVATAR_COLORS = ["#2563eb", "#4f46e5", "#0891b2", "#059669", "#d97706", "#e11d48"];
@@ -36,6 +51,26 @@ export default function ChatApp() {
   const [selectedUser, setSelectedUser] = useState<Profile | null>(null);
 
   const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
+
+  const [incomingCall, setIncomingCall] = useState<CallSignalPayload | null>(null);
+  const [activeCall, setActiveCall] = useState<ActiveCallState | null>(null);
+  const [callNotice, setCallNotice] = useState<string | null>(null);
+  const activeCallRef = useRef<ActiveCallState | null>(null);
+  const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    activeCallRef.current = activeCall;
+  }, [activeCall]);
+
+  const showCallNotice = useCallback((message: string) => {
+    setCallNotice(message);
+    if (noticeTimerRef.current) {
+      clearTimeout(noticeTimerRef.current);
+    }
+    noticeTimerRef.current = setTimeout(() => {
+      setCallNotice(null);
+    }, 4500);
+  }, []);
 
   // Lắng nghe sự kiện cài đặt PWA trên Chrome/Edge Desktop & Android
   useEffect(() => {
@@ -202,6 +237,111 @@ export default function ChatApp() {
     };
   }, [authUser, profile?.language, loadOtherUsers]);
 
+  // Kênh Supabase Realtime Broadcast toàn cục lắng nghe tín hiệu cuộc gọi đến
+  useEffect(() => {
+    if (!authUser || !isSupabaseConfigured()) return;
+
+    const supabase = getSupabaseClient();
+    const channel = supabase
+      .channel(getCallChannelName(authUser.id))
+      .on("broadcast", { event: "incoming_call" }, ({ payload }) => {
+        const signal = payload as CallSignalPayload | undefined;
+        if (!signal || signal.calleeId !== authUser.id) return;
+        // Bỏ qua nếu đang trong cuộc gọi khác
+        if (activeCallRef.current) return;
+        setIncomingCall(signal);
+      })
+      .on("broadcast", { event: "call_cancelled" }, ({ payload }) => {
+        const signal = payload as CallSignalPayload | undefined;
+        if (!signal) return;
+        setIncomingCall((prev) => (prev && prev.roomID === signal.roomID ? null : prev));
+      })
+      .on("broadcast", { event: "call_accepted" }, ({ payload }) => {
+        const signal = payload as CallSignalPayload | undefined;
+        if (!signal) return;
+        setActiveCall((prev) =>
+          prev && prev.roomID === signal.roomID ? { ...prev, answered: true } : prev
+        );
+      })
+      .on("broadcast", { event: "call_declined" }, ({ payload }) => {
+        const signal = payload as CallSignalPayload | undefined;
+        if (!signal) return;
+        if (activeCallRef.current && activeCallRef.current.roomID === signal.roomID) {
+          setActiveCall(null);
+          showCallNotice("Người kia đã từ chối cuộc gọi");
+        }
+      })
+      .subscribe();
+
+    return () => {
+      void supabase.removeChannel(channel);
+    };
+  }, [authUser, showCallNotice]);
+
+  const handleStartVideoCall = useCallback(
+    (peer: Profile) => {
+      if (!profile) return;
+      const roomID = [profile.id, peer.id].sort().join("_");
+      const callerName = profile.display_name || profile.email.split("@")[0] || "Người dùng";
+      const peerName = peer.display_name || peer.email.split("@")[0] || "Người dùng";
+
+      setActiveCall({
+        roomID,
+        peerId: peer.id,
+        peerName,
+        isCaller: true,
+        answered: false,
+      });
+
+      void sendCallSignal(peer.id, "incoming_call", {
+        roomID,
+        callerId: profile.id,
+        callerName,
+        calleeId: peer.id,
+      });
+    },
+    [profile]
+  );
+
+  const handleCloseActiveCall = useCallback(() => {
+    const current = activeCallRef.current;
+    setActiveCall(null);
+
+    if (current && current.isCaller && !current.answered && profile) {
+      const callerName = profile.display_name || profile.email.split("@")[0] || "Người dùng";
+      void sendCallSignal(current.peerId, "call_cancelled", {
+        roomID: current.roomID,
+        callerId: profile.id,
+        callerName,
+        calleeId: current.peerId,
+      });
+    }
+  }, [profile]);
+
+  const handleAcceptIncomingCall = useCallback(() => {
+    if (!incomingCall) return;
+    const call = incomingCall;
+    setIncomingCall(null);
+
+    setActiveCall({
+      roomID: call.roomID,
+      peerId: call.callerId,
+      peerName: call.callerName,
+      isCaller: false,
+      answered: true,
+    });
+
+    void sendCallSignal(call.callerId, "call_accepted", call);
+  }, [incomingCall]);
+
+  const handleDeclineIncomingCall = useCallback(() => {
+    if (!incomingCall) return;
+    const call = incomingCall;
+    setIncomingCall(null);
+
+    void sendCallSignal(call.callerId, "call_declined", call);
+  }, [incomingCall]);
+
   const handleSignOut = async () => {
     const supabase = getSupabaseClient();
     await supabase.auth.signOut();
@@ -210,6 +350,8 @@ export default function ChatApp() {
     setUsers([]);
     setSelectedUser(null);
     setEditingLanguage(false);
+    setIncomingCall(null);
+    setActiveCall(null);
   };
 
   if (initializing) {
@@ -247,7 +389,7 @@ export default function ChatApp() {
   // - Desktop (md+): 2 cột giống Zalo Web / Messenger
   // - Mobile (<md): 1 cột (Danh sách chat hoặc Khung chat có nút Quay lại)
   return (
-    <main className="flex h-dvh w-full overflow-hidden bg-slate-100">
+    <main className="relative flex h-dvh w-full overflow-hidden bg-slate-100">
       {/* Cột trái: Danh sách người dùng (ẩn trên Mobile khi đang mở khung chat) */}
       <div className={`${selectedUser ? "hidden md:flex" : "flex"} h-full w-full md:w-auto`}>
         <Sidebar
@@ -271,6 +413,7 @@ export default function ChatApp() {
             currentUser={profile}
             recipient={selectedUser}
             onBack={() => setSelectedUser(null)}
+            onStartVideoCall={handleStartVideoCall}
           />
         ) : (
           <div className="flex h-full w-full flex-col items-center justify-center bg-slate-50 px-6 text-center">
@@ -280,11 +423,39 @@ export default function ChatApp() {
             <h2 className="text-lg font-bold text-slate-800">Chào mừng đến với LingoChat</h2>
             <p className="mt-1.5 max-w-sm text-sm text-slate-500">
               Chọn một người dùng ở cột bên trái để bắt đầu nhắn tin 1-1 thời gian thực với tính
-              năng tự động dịch bằng Gemini Flash.
+              năng tự động dịch và gọi video.
             </p>
           </div>
         )}
       </div>
+
+      {/* Thông báo khi người kia từ chối cuộc gọi */}
+      {callNotice && (
+        <div className="fixed left-1/2 top-5 z-[70] flex -translate-x-1/2 items-center gap-2 rounded-2xl bg-slate-900 px-4 py-3 text-sm font-medium text-white shadow-xl">
+          <PhoneOff className="h-4 w-4 text-red-400" />
+          <span>{callNotice}</span>
+        </div>
+      )}
+
+      {/* Popup cuộc gọi video đến (toàn cục) */}
+      {incomingCall && (
+        <IncomingCallPopup
+          call={incomingCall}
+          onAccept={handleAcceptIncomingCall}
+          onDecline={handleDeclineIncomingCall}
+        />
+      )}
+
+      {/* Màn hình gọi Video ZEGOCLOUD 1-1 */}
+      {activeCall && (
+        <VideoCallModal
+          roomID={activeCall.roomID}
+          userID={profile.id}
+          userName={profile.display_name || profile.email.split("@")[0] || "User"}
+          peerName={activeCall.peerName}
+          onClose={handleCloseActiveCall}
+        />
+      )}
     </main>
   );
 }
