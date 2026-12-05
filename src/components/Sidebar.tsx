@@ -8,6 +8,7 @@ interface SidebarProps {
   currentUser: Profile;
   users: Profile[];
   selectedUser: Profile | null;
+  onlineUserIds: Set<string>;
   loadingUsers: boolean;
   canInstallPwa: boolean;
   onSelectUser: (user: Profile) => void;
@@ -30,6 +31,7 @@ export default function Sidebar({
   currentUser,
   users,
   selectedUser,
+  onlineUserIds,
   loadingUsers,
   canInstallPwa,
   onSelectUser,
@@ -158,6 +160,7 @@ export default function Sidebar({
           <ul className="space-y-1">
             {filteredUsers.map((user) => {
               const isSelected = selectedUser?.id === user.id;
+              const isOnline = onlineUserIds.has(user.id);
               const lang = user.language ?? "vi";
               const langMeta = LANGUAGE_LABELS[lang];
               return (
@@ -171,11 +174,19 @@ export default function Sidebar({
                         : "text-slate-800 hover:bg-slate-100/80"
                     }`}
                   >
-                    <div
-                      className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-sm font-bold text-white shadow-sm"
-                      style={{ backgroundColor: user.avatar_color || "#4f46e5" }}
-                    >
-                      {getInitials(user.display_name, user.email)}
+                    <div className="relative shrink-0">
+                      <div
+                        className="flex h-11 w-11 items-center justify-center rounded-full text-sm font-bold text-white shadow-sm"
+                        style={{ backgroundColor: user.avatar_color || "#4f46e5" }}
+                      >
+                        {getInitials(user.display_name, user.email)}
+                      </div>
+                      {isOnline && (
+                        <span
+                          title="Đang hoạt động"
+                          className="absolute bottom-0 right-0 h-3 w-3 rounded-full bg-emerald-500 ring-2 ring-white"
+                        />
+                      )}
                     </div>
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center justify-between gap-2">

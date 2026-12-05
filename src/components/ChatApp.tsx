@@ -51,6 +51,7 @@ export default function ChatApp() {
   const [selectedUser, setSelectedUser] = useState<Profile | null>(null);
 
   const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
+  const [onlineUserIds, setOnlineUserIds] = useState<Set<string>>(() => new Set());
 
   const [incomingCall, setIncomingCall] = useState<CallSignalPayload | null>(null);
   const [activeCall, setActiveCall] = useState<ActiveCallState | null>(null);
@@ -342,6 +343,53 @@ export default function ChatApp() {
     void sendCallSignal(call.callerId, "call_declined", call);
   }, [incomingCall]);
 
+  // Kênh Supabase Realtime Presence toàn cục theo dõi người dùng đang Online
+  useEffect(() => {
+    if (!authUser || !isSupabaseConfigured()) {
+      setOnlineUserIds(new Set());
+      return;
+    }
+
+    const supabase = getSupabaseClient();
+    const channel = supabase.channel("online_users", {
+      config: {
+        presence: {
+          key: authUser.id,
+        },
+      },
+    });
+
+    const syncPresence = () => {
+      const state = channel.presenceState<{ user_id?: string; online_at?: string }>();
+      const nextOnline = new Set<string>();
+      for (const [key, presences] of Object.entries(state)) {
+        if (key) nextOnline.add(key);
+        for (const p of presences) {
+          if (p.user_id) nextOnline.add(p.user_id);
+        }
+      }
+      setOnlineUserIds(nextOnline);
+    };
+
+    channel
+      .on("presence", { event: "sync" }, syncPresence)
+      .on("presence", { event: "join" }, syncPresence)
+      .on("presence", { event: "leave" }, syncPresence)
+      .subscribe((status) => {
+        if (status === "SUBSCRIBED") {
+          void channel.track({
+            user_id: authUser.id,
+            online_at: new Date().toISOString(),
+          });
+        }
+      });
+
+    return () => {
+      void channel.untrack().catch(() => {});
+      void supabase.removeChannel(channel);
+    };
+  }, [authUser]);
+
   const handleSignOut = async () => {
     const supabase = getSupabaseClient();
     await supabase.auth.signOut();
@@ -352,6 +400,7 @@ export default function ChatApp() {
     setEditingLanguage(false);
     setIncomingCall(null);
     setActiveCall(null);
+    setOnlineUserIds(new Set());
   };
 
   if (initializing) {
@@ -396,6 +445,7 @@ export default function ChatApp() {
           currentUser={profile}
           users={users}
           selectedUser={selectedUser}
+          onlineUserIds={onlineUserIds}
           loadingUsers={loadingUsers}
           canInstallPwa={Boolean(installPrompt)}
           onSelectUser={(u) => setSelectedUser(u)}
@@ -412,6 +462,7 @@ export default function ChatApp() {
           <ChatWindow
             currentUser={profile}
             recipient={selectedUser}
+            isRecipientOnline={onlineUserIds.has(selectedUser.id)}
             onBack={() => setSelectedUser(null)}
             onStartVideoCall={handleStartVideoCall}
           />

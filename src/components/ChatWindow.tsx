@@ -74,6 +74,7 @@ function toSpeechLocale(lang: string): string {
 interface ChatWindowProps {
   currentUser: Profile;
   recipient: Profile;
+  isRecipientOnline: boolean;
   onBack: () => void;
   onStartVideoCall: (peer: Profile) => void;
 }
@@ -101,6 +102,7 @@ function formatTime(iso: string): string {
 export default function ChatWindow({
   currentUser,
   recipient,
+  isRecipientOnline,
   onBack,
   onStartVideoCall,
 }: ChatWindowProps) {
@@ -111,14 +113,24 @@ export default function ChatWindow({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [isListening, setIsListening] = useState(false);
   const [speakingMsgId, setSpeakingMsgId] = useState<string | null>(null);
+  const [isPeerTyping, setIsPeerTyping] = useState(false);
 
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
   const voiceTranscriptRef = useRef("");
 
+  const chatChannelRef = useRef<ReturnType<ReturnType<typeof getSupabaseClient>["channel"]> | null>(
+    null
+  );
+  const typingStopTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const peerTypingSafetyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastTypingSentAtRef = useRef(0);
+  const isLocallyTypingRef = useRef(false);
+
   const myLang: AppLanguage = currentUser.language ?? "vi";
   const recipientLang: AppLanguage = recipient.language ?? "en";
+  const recipientDisplayName = recipient.display_name || recipient.email.split("@")[0];
 
   const scrollToBottom = (behavior: ScrollBehavior = "smooth") => {
     requestAnimationFrame(() => {
@@ -126,10 +138,35 @@ export default function ChatWindow({
     });
   };
 
-  // Tải lịch sử hội thoại 1-1 & lắng nghe Supabase Realtime
+  const broadcastTyping = (isTyping: boolean) => {
+    const channel = chatChannelRef.current;
+    if (!channel) return;
+    isLocallyTypingRef.current = isTyping;
+    void channel.send({
+      type: "broadcast",
+      event: "typing",
+      payload: {
+        senderId: currentUser.id,
+        isTyping,
+      },
+    });
+  };
+
+  const stopLocalTyping = () => {
+    if (typingStopTimerRef.current) {
+      clearTimeout(typingStopTimerRef.current);
+      typingStopTimerRef.current = null;
+    }
+    if (isLocallyTypingRef.current) {
+      broadcastTyping(false);
+    }
+  };
+
+  // Tải lịch sử hội thoại 1-1 & lắng nghe Supabase Realtime (Messages + Typing Broadcast)
   useEffect(() => {
     let active = true;
     const supabase = getSupabaseClient();
+    setIsPeerTyping(false);
 
     const loadMessages = async () => {
       setLoading(true);
@@ -172,6 +209,10 @@ export default function ChatWindow({
 
           if (!belongsToChat) return;
 
+          if (incoming.sender_id === recipient.id) {
+            setIsPeerTyping(false);
+          }
+
           setMessages((prev) => {
             if (prev.some((m) => m.id === incoming.id)) return prev;
             return [...prev, incoming];
@@ -179,11 +220,49 @@ export default function ChatWindow({
           scrollToBottom("smooth");
         }
       )
+      .on("broadcast", { event: "typing" }, ({ payload }) => {
+        const data = payload as { senderId?: string; isTyping?: boolean } | undefined;
+        if (!data || data.senderId !== recipient.id) return;
+
+        if (peerTypingSafetyTimerRef.current) {
+          clearTimeout(peerTypingSafetyTimerRef.current);
+          peerTypingSafetyTimerRef.current = null;
+        }
+
+        if (data.isTyping) {
+          setIsPeerTyping(true);
+          // Tự ẩn sau 4 giây nếu đối phương đột ngột mất mạng
+          peerTypingSafetyTimerRef.current = setTimeout(() => {
+            setIsPeerTyping(false);
+          }, 4000);
+        } else {
+          setIsPeerTyping(false);
+        }
+      })
       .subscribe();
+
+    chatChannelRef.current = channel;
 
     return () => {
       active = false;
-      supabase.removeChannel(channel);
+      if (typingStopTimerRef.current) {
+        clearTimeout(typingStopTimerRef.current);
+        typingStopTimerRef.current = null;
+      }
+      if (peerTypingSafetyTimerRef.current) {
+        clearTimeout(peerTypingSafetyTimerRef.current);
+        peerTypingSafetyTimerRef.current = null;
+      }
+      if (isLocallyTypingRef.current) {
+        isLocallyTypingRef.current = false;
+        void channel.send({
+          type: "broadcast",
+          event: "typing",
+          payload: { senderId: currentUser.id, isTyping: false },
+        });
+      }
+      chatChannelRef.current = null;
+      void supabase.removeChannel(channel);
     };
   }, [currentUser.id, recipient.id]);
 
@@ -260,10 +339,34 @@ export default function ChatWindow({
     }
   };
 
+  const handleDraftChange = (value: string) => {
+    setDraft(value);
+
+    if (!value.trim()) {
+      stopLocalTyping();
+      return;
+    }
+
+    const now = Date.now();
+    if (!isLocallyTypingRef.current || now - lastTypingSentAtRef.current >= 1200) {
+      lastTypingSentAtRef.current = now;
+      broadcastTyping(true);
+    }
+
+    if (typingStopTimerRef.current) {
+      clearTimeout(typingStopTimerRef.current);
+    }
+    typingStopTimerRef.current = setTimeout(() => {
+      broadcastTyping(false);
+      typingStopTimerRef.current = null;
+    }, 1800);
+  };
+
   const handleSend = async () => {
     const content = draft.trim();
     if (!content || sending) return;
 
+    stopLocalTyping();
     setSending(true);
     try {
       await sendMessageContent(content, true);
@@ -450,18 +553,35 @@ export default function ChatWindow({
             <ArrowLeft className="h-5 w-5" />
           </button>
 
-          <div
-            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-sm font-bold text-white shadow-sm"
-            style={{ backgroundColor: recipient.avatar_color || "#4f46e5" }}
-          >
-            {getInitials(recipient.display_name, recipient.email)}
+          <div className="relative shrink-0">
+            <div
+              className="flex h-10 w-10 items-center justify-center rounded-full text-sm font-bold text-white shadow-sm"
+              style={{ backgroundColor: recipient.avatar_color || "#4f46e5" }}
+            >
+              {getInitials(recipient.display_name, recipient.email)}
+            </div>
+            {isRecipientOnline && (
+              <span
+                title="Đang hoạt động"
+                className="absolute bottom-0 right-0 h-3 w-3 rounded-full bg-emerald-500 ring-2 ring-white"
+              />
+            )}
           </div>
 
           <div className="min-w-0">
             <h2 className="truncate text-sm font-bold text-slate-900 sm:text-base">
-              {recipient.display_name || recipient.email.split("@")[0]}
+              {recipientDisplayName}
             </h2>
-            <p className="truncate text-xs text-slate-500">{recipient.email}</p>
+            <p className="flex items-center gap-1.5 truncate text-xs">
+              <span
+                className={`inline-block h-1.5 w-1.5 shrink-0 rounded-full ${
+                  isRecipientOnline ? "bg-emerald-500" : "bg-slate-300"
+                }`}
+              />
+              <span className={isRecipientOnline ? "font-medium text-emerald-600" : "text-slate-400"}>
+                {isRecipientOnline ? "Đang hoạt động" : "Ngoại tuyến"}
+              </span>
+            </p>
           </div>
         </div>
 
@@ -618,6 +738,20 @@ export default function ChatWindow({
         </div>
       )}
 
+      {/* Trạng thái đối phương đang nhập tin nhắn (Typing Indicator) */}
+      {isPeerTyping && (
+        <div className="border-t border-slate-100 bg-slate-50/90 px-4 py-1.5 sm:px-6">
+          <div className="mx-auto flex max-w-3xl items-center gap-2 text-xs font-medium text-slate-500">
+            <span>{recipientDisplayName} đang nhập</span>
+            <span className="inline-flex items-center gap-0.5" aria-hidden="true">
+              <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-blue-500 [animation-delay:-0.3s]" />
+              <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-blue-500 [animation-delay:-0.15s]" />
+              <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-blue-500" />
+            </span>
+          </div>
+        </div>
+      )}
+
       {/* Thanh nhập tin nhắn tối ưu 1 tay trên Mobile & phím Enter trên Desktop */}
       <div className="safe-bottom border-t border-slate-200 bg-white px-3 py-2.5 sm:px-5 sm:py-3">
         <div className="mx-auto flex max-w-3xl items-end gap-2">
@@ -641,7 +775,7 @@ export default function ChatWindow({
             ref={textareaRef}
             rows={1}
             value={draft}
-            onChange={(e) => setDraft(e.target.value)}
+            onChange={(e) => handleDraftChange(e.target.value)}
             onKeyDown={handleKeyDown}
             disabled={sending}
             placeholder={
