@@ -1,9 +1,10 @@
 "use client";
 
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
-import { ArrowLeft, Languages, Loader2, Send, Sparkles } from "lucide-react";
+import { ArrowLeft, Languages, Loader2, Send, Sparkles, Video } from "lucide-react";
 import { LANGUAGE_LABELS, type AppLanguage, type Message, type Profile } from "@/types/chat";
 import { getSupabaseClient } from "@/lib/supabase";
+import VideoCallModal from "@/components/VideoCallModal";
 
 interface ChatWindowProps {
   currentUser: Profile;
@@ -37,12 +38,14 @@ export default function ChatWindow({ currentUser, recipient, onBack }: ChatWindo
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [inVideoCall, setInVideoCall] = useState(false);
 
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   const myLang: AppLanguage = currentUser.language ?? "vi";
   const recipientLang: AppLanguage = recipient.language ?? "en";
+  const roomID = [currentUser.id, recipient.id].sort().join("_");
 
   const scrollToBottom = (behavior: ScrollBehavior = "smooth") => {
     requestAnimationFrame(() => {
@@ -119,74 +122,88 @@ export default function ChatWindow({ currentUser, recipient, onBack }: ChatWindo
     el.style.height = `${Math.min(el.scrollHeight, 132)}px`;
   }, [draft]);
 
+  const sendMessageContent = async (rawContent: string, clearDraft = false) => {
+    const content = rawContent.trim();
+    if (!content) return;
+
+    setErrorMsg(null);
+
+    // 1. Gọi API Route dịch tự động sang ngôn ngữ người nhận
+    let translatedText = content;
+    try {
+      const res = await fetch("/api/translate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          text: content,
+          sourceLanguage: myLang,
+          targetLanguage: recipientLang,
+        }),
+      });
+
+      if (res.ok) {
+        const data = (await res.json()) as {
+          translatedText?: string;
+          warning?: string;
+        };
+        if (data.translatedText) {
+          translatedText = data.translatedText;
+        }
+        if (data.warning) {
+          setErrorMsg(data.warning);
+        }
+      }
+    } catch (translateErr) {
+      console.warn("Translation request failed, falling back to original text:", translateErr);
+    }
+
+    // 2. Lưu cả bản gốc và bản dịch vào bảng messages
+    const supabase = getSupabaseClient();
+    const { data: inserted, error } = await supabase
+      .from("messages")
+      .insert({
+        sender_id: currentUser.id,
+        receiver_id: recipient.id,
+        original_text: content,
+        translated_text: translatedText,
+        source_language: myLang,
+        target_language: recipientLang,
+      })
+      .select()
+      .single();
+
+    if (error) {
+      setErrorMsg(`Gửi tin nhắn thất bại: ${error.message}`);
+      return;
+    }
+
+    if (clearDraft) {
+      setDraft("");
+    }
+    if (inserted) {
+      const newMsg = inserted as Message;
+      setMessages((prev) => (prev.some((m) => m.id === newMsg.id) ? prev : [...prev, newMsg]));
+      scrollToBottom("smooth");
+    }
+  };
+
   const handleSend = async () => {
     const content = draft.trim();
     if (!content || sending) return;
 
     setSending(true);
-    setErrorMsg(null);
-
     try {
-      // 1. Gọi API Route dùng Gemini Flash dịch sang ngôn ngữ người nhận
-      let translatedText = content;
-      try {
-        const res = await fetch("/api/translate", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            text: content,
-            sourceLanguage: myLang,
-            targetLanguage: recipientLang,
-          }),
-        });
-
-        if (res.ok) {
-          const data = (await res.json()) as {
-            translatedText?: string;
-            warning?: string;
-          };
-          if (data.translatedText) {
-            translatedText = data.translatedText;
-          }
-          if (data.warning) {
-            setErrorMsg(data.warning);
-          }
-        }
-      } catch (translateErr) {
-        console.warn("Translation request failed, falling back to original text:", translateErr);
-      }
-
-      // 2. Lưu cả bản gốc và bản dịch vào bảng messages
-      const supabase = getSupabaseClient();
-      const { data: inserted, error } = await supabase
-        .from("messages")
-        .insert({
-          sender_id: currentUser.id,
-          receiver_id: recipient.id,
-          original_text: content,
-          translated_text: translatedText,
-          source_language: myLang,
-          target_language: recipientLang,
-        })
-        .select()
-        .single();
-
-      if (error) {
-        setErrorMsg(`Gửi tin nhắn thất bại: ${error.message}`);
-        return;
-      }
-
-      setDraft("");
-      if (inserted) {
-        const newMsg = inserted as Message;
-        setMessages((prev) => (prev.some((m) => m.id === newMsg.id) ? prev : [...prev, newMsg]));
-        scrollToBottom("smooth");
-      }
+      await sendMessageContent(content, true);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Đã xảy ra lỗi khi gửi tin nhắn.");
     } finally {
       setSending(false);
     }
+  };
+
+  const handleStartVideoCall = () => {
+    setInVideoCall(true);
+    void sendMessageContent("📹 Đã bắt đầu cuộc gọi video", false);
   };
 
   // Nhấn Enter để gửi trên máy tính, Shift + Enter để xuống dòng
@@ -227,12 +244,24 @@ export default function ChatWindow({ currentUser, recipient, onBack }: ChatWindo
           </div>
         </div>
 
-        {/* Badge hướng dịch tự động */}
-        <div className="flex shrink-0 items-center gap-1.5 rounded-full border border-blue-100 bg-blue-50/80 px-2.5 py-1 text-xs font-semibold text-blue-700">
-          <Languages className="h-3.5 w-3.5" />
-          <span>
-            {LANGUAGE_LABELS[myLang].short} → {LANGUAGE_LABELS[recipientLang].short}
-          </span>
+        {/* Nút gọi Video 1-1 & Badge hướng dịch tự động */}
+        <div className="flex shrink-0 items-center gap-2">
+          <button
+            type="button"
+            onClick={handleStartVideoCall}
+            aria-label="Gọi video 1-1"
+            title="Gọi video 1-1"
+            className="flex h-9 w-9 items-center justify-center rounded-xl bg-blue-50 text-blue-600 transition hover:bg-blue-600 hover:text-white active:scale-95"
+          >
+            <Video className="h-4 w-4" />
+          </button>
+
+          <div className="flex shrink-0 items-center gap-1.5 rounded-full border border-blue-100 bg-blue-50/80 px-2.5 py-1 text-xs font-semibold text-blue-700">
+            <Languages className="h-3.5 w-3.5" />
+            <span>
+              {LANGUAGE_LABELS[myLang].short} → {LANGUAGE_LABELS[recipientLang].short}
+            </span>
+          </div>
         </div>
       </header>
 
@@ -350,6 +379,15 @@ export default function ChatWindow({ currentUser, recipient, onBack }: ChatWindo
           </button>
         </div>
       </div>
+      {inVideoCall && (
+        <VideoCallModal
+          roomID={roomID}
+          userID={currentUser.id}
+          userName={currentUser.display_name || currentUser.email.split("@")[0] || "User"}
+          peerName={recipient.display_name || recipient.email.split("@")[0] || "User"}
+          onClose={() => setInVideoCall(false)}
+        />
+      )}
     </section>
   );
 }

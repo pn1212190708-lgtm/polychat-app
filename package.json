@@ -11,6 +11,7 @@
   "dependencies": {
     "@google/genai": "^3.5.0",
     "@supabase/supabase-js": "^2.49.4",
+    "@zegocloud/zego-uikit-prebuilt": "^2.18.5",
     "lucide-react": "^0.511.0",
     "next": "^15.3.3",
     "react": "^19.1.0",
