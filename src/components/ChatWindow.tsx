@@ -1,9 +1,75 @@
 "use client";
 
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
-import { ArrowLeft, Languages, Loader2, Send, Sparkles, Video } from "lucide-react";
+import {
+  ArrowLeft,
+  Languages,
+  Loader2,
+  Mic,
+  Send,
+  Sparkles,
+  Video,
+  Volume2,
+  VolumeX,
+} from "lucide-react";
 import { LANGUAGE_LABELS, type AppLanguage, type Message, type Profile } from "@/types/chat";
 import { getSupabaseClient } from "@/lib/supabase";
+
+interface SpeechRecognitionAlternativeLike {
+  transcript: string;
+}
+
+interface SpeechRecognitionResultLike {
+  isFinal: boolean;
+  length: number;
+  [index: number]: SpeechRecognitionAlternativeLike;
+}
+
+interface SpeechRecognitionEventLike {
+  resultIndex: number;
+  results: {
+    length: number;
+    [index: number]: SpeechRecognitionResultLike;
+  };
+}
+
+interface SpeechRecognitionErrorEventLike {
+  error: string;
+}
+
+interface SpeechRecognitionInstance {
+  lang: string;
+  interimResults: boolean;
+  continuous: boolean;
+  maxAlternatives: number;
+  onstart: (() => void) | null;
+  onresult: ((event: SpeechRecognitionEventLike) => void) | null;
+  onerror: ((event: SpeechRecognitionErrorEventLike) => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+  abort: () => void;
+}
+
+type SpeechRecognitionConstructor = new () => SpeechRecognitionInstance;
+
+type SpeechWindow = Window & {
+  SpeechRecognition?: SpeechRecognitionConstructor;
+  webkitSpeechRecognition?: SpeechRecognitionConstructor;
+};
+
+const SPEECH_LOCALE_MAP: Record<string, string> = {
+  vi: "vi-VN",
+  en: "en-US",
+  ja: "ja-JP",
+  ko: "ko-KR",
+  zh: "zh-CN",
+  fr: "fr-FR",
+};
+
+function toSpeechLocale(lang: string): string {
+  return SPEECH_LOCALE_MAP[lang] ?? "en-US";
+}
 
 interface ChatWindowProps {
   currentUser: Profile;
@@ -43,9 +109,13 @@ export default function ChatWindow({
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [isListening, setIsListening] = useState(false);
+  const [speakingMsgId, setSpeakingMsgId] = useState<string | null>(null);
 
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
+  const voiceTranscriptRef = useRef("");
 
   const myLang: AppLanguage = currentUser.language ?? "vi";
   const recipientLang: AppLanguage = recipient.language ?? "en";
@@ -217,6 +287,154 @@ export default function ChatWindow({
     }
   };
 
+  // Dọn dẹp SpeechRecognition & speechSynthesis khi đổi hội thoại hoặc đóng component
+  useEffect(() => {
+    return () => {
+      try {
+        recognitionRef.current?.abort();
+      } catch {
+        // Ignore cleanup errors
+      }
+      recognitionRef.current = null;
+      if (typeof window !== "undefined" && "speechSynthesis" in window) {
+        try {
+          window.speechSynthesis.cancel();
+        } catch {
+          // Ignore cleanup errors
+        }
+      }
+    };
+  }, [recipient.id]);
+
+  // 1. Nhắn tin bằng giọng nói (Speech-to-Text) bằng Web Speech API
+  const handleToggleVoiceInput = () => {
+    if (typeof window === "undefined") return;
+
+    // Nếu đang ghi âm -> bấm lại để dừng (onend sẽ tự động gửi nếu có nội dung)
+    if (isListening && recognitionRef.current) {
+      try {
+        recognitionRef.current.stop();
+      } catch {
+        setIsListening(false);
+      }
+      return;
+    }
+
+    const speechWindow = window as SpeechWindow;
+    const RecognitionCtor =
+      speechWindow.SpeechRecognition || speechWindow.webkitSpeechRecognition;
+
+    if (!RecognitionCtor) {
+      setErrorMsg("Trình duyệt này chưa hỗ trợ nhập giọng nói (Web Speech API).");
+      return;
+    }
+
+    try {
+      setErrorMsg(null);
+      voiceTranscriptRef.current = "";
+
+      const recognition = new RecognitionCtor();
+      recognition.lang = toSpeechLocale(myLang);
+      recognition.interimResults = true;
+      recognition.continuous = false;
+      recognition.maxAlternatives = 1;
+
+      recognition.onstart = () => {
+        setIsListening(true);
+      };
+
+      recognition.onresult = (event) => {
+        let combined = "";
+        for (let i = 0; i < event.results.length; i += 1) {
+          combined += event.results[i]?.[0]?.transcript ?? "";
+        }
+        const cleaned = combined.trim();
+        voiceTranscriptRef.current = cleaned;
+        setDraft(cleaned);
+      };
+
+      recognition.onerror = (event) => {
+        setIsListening(false);
+        recognitionRef.current = null;
+        if (event.error === "not-allowed" || event.error === "service-not-allowed") {
+          setErrorMsg("Vui lòng cấp quyền Micro cho trình duyệt để gửi tin nhắn thoại.");
+        } else if (event.error !== "no-speech" && event.error !== "aborted") {
+          setErrorMsg("Không thể nhận diện giọng nói lúc này, vui lòng thử lại.");
+        }
+      };
+
+      recognition.onend = () => {
+        setIsListening(false);
+        recognitionRef.current = null;
+
+        const spokenText = voiceTranscriptRef.current.trim();
+        voiceTranscriptRef.current = "";
+        if (spokenText) {
+          setSending(true);
+          void sendMessageContent(spokenText, true).finally(() => {
+            setSending(false);
+          });
+        }
+      };
+
+      recognitionRef.current = recognition;
+      recognition.start();
+    } catch {
+      setIsListening(false);
+      recognitionRef.current = null;
+      setErrorMsg("Không thể khởi động Micro trên trình duyệt này.");
+    }
+  };
+
+  // 2. Đọc to bản dịch (Text-to-Speech) bằng window.speechSynthesis
+  const handleToggleSpeak = (msg: Message) => {
+    if (typeof window === "undefined" || !("speechSynthesis" in window)) {
+      setErrorMsg("Trình duyệt này chưa hỗ trợ đọc văn bản (Text-to-Speech).");
+      return;
+    }
+
+    try {
+      // Nếu đang đọc đúng tin nhắn này -> bấm lại để dừng
+      if (speakingMsgId === msg.id) {
+        window.speechSynthesis.cancel();
+        setSpeakingMsgId(null);
+        return;
+      }
+
+      window.speechSynthesis.cancel();
+
+      const textToRead = msg.translated_text.trim();
+      if (!textToRead) return;
+
+      const targetLocale = toSpeechLocale(msg.target_language);
+      const utterance = new SpeechSynthesisUtterance(textToRead);
+      utterance.lang = targetLocale;
+
+      const voices = window.speechSynthesis.getVoices();
+      const matchedVoice =
+        voices.find((v) => v.lang.toLowerCase() === targetLocale.toLowerCase()) ||
+        voices.find((v) =>
+          v.lang.toLowerCase().startsWith(msg.target_language.toLowerCase())
+        );
+      if (matchedVoice) {
+        utterance.voice = matchedVoice;
+      }
+
+      utterance.onend = () => {
+        setSpeakingMsgId((prev) => (prev === msg.id ? null : prev));
+      };
+      utterance.onerror = () => {
+        setSpeakingMsgId((prev) => (prev === msg.id ? null : prev));
+      };
+
+      setSpeakingMsgId(msg.id);
+      window.speechSynthesis.speak(utterance);
+    } catch {
+      setSpeakingMsgId(null);
+      setErrorMsg("Không thể phát giọng đọc lúc này.");
+    }
+  };
+
   return (
     <section className="flex h-full w-full flex-1 flex-col bg-slate-50">
       {/* Header khung chat */}
@@ -295,6 +513,9 @@ export default function ChatWindow({
               const hasDifferentTranslation =
                 msg.translated_text.trim() !== msg.original_text.trim();
 
+              const isSpeaking = speakingMsgId === msg.id;
+              const hasTranslationText = Boolean(msg.translated_text.trim());
+
               return (
                 <div
                   key={msg.id}
@@ -314,20 +535,60 @@ export default function ChatWindow({
                           {msg.original_text}
                         </p>
                         {hasDifferentTranslation && (
-                          <p className="mt-1.5 whitespace-pre-wrap break-words border-t border-white/20 pt-1.5 text-xs leading-relaxed text-blue-100/90">
-                            <span className="mr-1 font-semibold opacity-80">
-                              {LANGUAGE_LABELS[msg.target_language].short}:
-                            </span>
-                            {msg.translated_text}
-                          </p>
+                          <div className="mt-1.5 flex items-start justify-between gap-2 border-t border-white/20 pt-1.5">
+                            <p className="min-w-0 flex-1 whitespace-pre-wrap break-words text-xs leading-relaxed text-blue-100/90">
+                              <span className="mr-1 font-semibold opacity-80">
+                                {LANGUAGE_LABELS[msg.target_language].short}:
+                              </span>
+                              {msg.translated_text}
+                            </p>
+                            <button
+                              type="button"
+                              onClick={() => handleToggleSpeak(msg)}
+                              aria-label={isSpeaking ? "Dừng đọc bản dịch" : "Đọc bản dịch"}
+                              title={isSpeaking ? "Dừng đọc" : "Đọc bản dịch"}
+                              className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-full transition ${
+                                isSpeaking
+                                  ? "bg-white text-blue-600"
+                                  : "bg-white/15 text-blue-50 hover:bg-white/25"
+                              }`}
+                            >
+                              {isSpeaking ? (
+                                <VolumeX className="h-3.5 w-3.5" />
+                              ) : (
+                                <Volume2 className="h-3.5 w-3.5" />
+                              )}
+                            </button>
+                          </div>
                         )}
                       </>
                     ) : (
                       <>
-                        {/* Người nhận: bản dịch TO RÕ phía trên, chữ gốc MỜ NHỎ phía dưới */}
-                        <p className="whitespace-pre-wrap break-words text-[15px] font-medium leading-relaxed text-slate-900 sm:text-base">
-                          {msg.translated_text}
-                        </p>
+                        {/* Người nhận: bản dịch TO RÕ phía trên + nút Loa đọc bản dịch, chữ gốc MỜ NHỎ phía dưới */}
+                        <div className="flex items-start justify-between gap-2.5">
+                          <p className="min-w-0 flex-1 whitespace-pre-wrap break-words text-[15px] font-medium leading-relaxed text-slate-900 sm:text-base">
+                            {msg.translated_text}
+                          </p>
+                          {hasTranslationText && (
+                            <button
+                              type="button"
+                              onClick={() => handleToggleSpeak(msg)}
+                              aria-label={isSpeaking ? "Dừng đọc bản dịch" : "Đọc bản dịch"}
+                              title={isSpeaking ? "Dừng đọc" : "Đọc bản dịch"}
+                              className={`mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-full transition ${
+                                isSpeaking
+                                  ? "bg-blue-600 text-white shadow-xs"
+                                  : "bg-slate-100 text-slate-600 hover:bg-blue-50 hover:text-blue-600"
+                              }`}
+                            >
+                              {isSpeaking ? (
+                                <VolumeX className="h-3.5 w-3.5" />
+                              ) : (
+                                <Volume2 className="h-3.5 w-3.5" />
+                              )}
+                            </button>
+                          )}
+                        </div>
                         {hasDifferentTranslation && (
                           <p className="mt-1.5 whitespace-pre-wrap break-words border-t border-slate-100 pt-1.5 text-xs leading-relaxed text-slate-400">
                             <span className="mr-1 font-medium text-slate-400">
@@ -360,6 +621,22 @@ export default function ChatWindow({
       {/* Thanh nhập tin nhắn tối ưu 1 tay trên Mobile & phím Enter trên Desktop */}
       <div className="safe-bottom border-t border-slate-200 bg-white px-3 py-2.5 sm:px-5 sm:py-3">
         <div className="mx-auto flex max-w-3xl items-end gap-2">
+          {/* Nút Micro gửi tin nhắn bằng giọng nói (Speech-to-Text) */}
+          <button
+            type="button"
+            onClick={handleToggleVoiceInput}
+            disabled={sending}
+            aria-label={isListening ? "Dừng ghi âm và gửi" : "Nhập tin nhắn bằng giọng nói"}
+            title={isListening ? "Đang nghe... Chạm để dừng và gửi" : "Nói để gửi tin nhắn"}
+            className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl transition active:scale-95 disabled:cursor-not-allowed disabled:opacity-50 ${
+              isListening
+                ? "animate-pulse bg-red-600 text-white shadow-md shadow-red-600/30"
+                : "bg-slate-100 text-slate-600 hover:bg-blue-50 hover:text-blue-600"
+            }`}
+          >
+            <Mic className="h-5 w-5" />
+          </button>
+
           <textarea
             ref={textareaRef}
             rows={1}
@@ -367,7 +644,11 @@ export default function ChatWindow({
             onChange={(e) => setDraft(e.target.value)}
             onKeyDown={handleKeyDown}
             disabled={sending}
-            placeholder={`Nhắn tin bằng ${LANGUAGE_LABELS[myLang].native}... (Enter để gửi, Shift+Enter xuống dòng)`}
+            placeholder={
+              isListening
+                ? `Đang nghe (${LANGUAGE_LABELS[myLang].native})... Chạm Micro để dừng & gửi`
+                : `Nhắn tin bằng ${LANGUAGE_LABELS[myLang].native}... (Enter để gửi, Shift+Enter xuống dòng)`
+            }
             className="max-h-32 min-h-[44px] flex-1 resize-none rounded-2xl border border-slate-200 bg-slate-50 px-4 py-2.5 text-sm text-slate-900 outline-none transition placeholder:text-slate-400 focus:border-blue-500 focus:bg-white focus:ring-2 focus:ring-blue-500/15 disabled:opacity-60"
           />
 
