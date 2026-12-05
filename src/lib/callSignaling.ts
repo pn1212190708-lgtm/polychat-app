@@ -1,4 +1,5 @@
 import { getSupabaseClient } from "@/lib/supabase";
+import type { AppLanguage } from "@/types/chat";
 
 export type CallSignalEvent =
   | "incoming_call"
@@ -10,6 +11,7 @@ export interface CallSignalPayload {
   roomID: string;
   callerId: string;
   callerName: string;
+  callerLanguage?: AppLanguage;
   calleeId: string;
 }
 

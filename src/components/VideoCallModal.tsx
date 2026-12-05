@@ -14,6 +14,8 @@ const VideoCallInner = dynamic(() => import("./VideoCallInner"), {
   ),
 });
 
+export type { VideoCallModalProps };
+
 export default function VideoCallModal(props: VideoCallModalProps) {
   return <VideoCallInner {...props} />;
 }

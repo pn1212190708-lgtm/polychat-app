@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Loader2, MessageSquareText, PhoneOff } from "lucide-react";
 import type { User } from "@supabase/supabase-js";
-import type { Profile } from "@/types/chat";
+import type { AppLanguage, Profile } from "@/types/chat";
 import { getSupabaseClient, isSupabaseConfigured } from "@/lib/supabase";
 import {
   getCallChannelName,
@@ -26,6 +26,7 @@ interface ActiveCallState {
   roomID: string;
   peerId: string;
   peerName: string;
+  peerLanguage: AppLanguage;
   isCaller: boolean;
   answered: boolean;
 }
@@ -285,11 +286,14 @@ export default function ChatApp() {
       const roomID = [profile.id, peer.id].sort().join("_");
       const callerName = profile.display_name || profile.email.split("@")[0] || "Người dùng";
       const peerName = peer.display_name || peer.email.split("@")[0] || "Người dùng";
+      const myLang: AppLanguage = profile.language ?? "vi";
+      const targetPeerLang: AppLanguage = peer.language ?? (myLang === "vi" ? "en" : "vi");
 
       setActiveCall({
         roomID,
         peerId: peer.id,
         peerName,
+        peerLanguage: targetPeerLang,
         isCaller: true,
         answered: false,
       });
@@ -298,6 +302,7 @@ export default function ChatApp() {
         roomID,
         callerId: profile.id,
         callerName,
+        callerLanguage: myLang,
         calleeId: peer.id,
       });
     },
@@ -324,16 +329,22 @@ export default function ChatApp() {
     const call = incomingCall;
     setIncomingCall(null);
 
+    const matchedCaller = users.find((u) => u.id === call.callerId);
+    const myLang: AppLanguage = profile?.language ?? "vi";
+    const resolvedPeerLang: AppLanguage =
+      call.callerLanguage ?? matchedCaller?.language ?? (myLang === "vi" ? "en" : "vi");
+
     setActiveCall({
       roomID: call.roomID,
       peerId: call.callerId,
       peerName: call.callerName,
+      peerLanguage: resolvedPeerLang,
       isCaller: false,
       answered: true,
     });
 
     void sendCallSignal(call.callerId, "call_accepted", call);
-  }, [incomingCall]);
+  }, [incomingCall, profile?.language, users]);
 
   const handleDeclineIncomingCall = useCallback(() => {
     if (!incomingCall) return;
@@ -504,6 +515,8 @@ export default function ChatApp() {
           userID={profile.id}
           userName={profile.display_name || profile.email.split("@")[0] || "User"}
           peerName={activeCall.peerName}
+          currentUserLanguage={profile.language ?? "vi"}
+          peerLanguage={activeCall.peerLanguage}
           onClose={handleCloseActiveCall}
         />
       )}
